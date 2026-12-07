@@ -1,0 +1,11 @@
+# Cookie de sesión de TeraBox: NUNCA subirla
+cookie_terabox.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Descargas a medias si se ejecuta desde aquí
+*.part
