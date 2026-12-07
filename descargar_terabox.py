@@ -13,7 +13,11 @@ La cookie solo se envía a TeraBox.
 import getpass
 import os
 import re
+import shutil
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -35,6 +39,10 @@ CARPETA_SCRIPT = Path(__file__).resolve().parent
 ARCHIVO_COOKIE = CARPETA_SCRIPT / "cookie_terabox.txt"
 CARPETA_DESTINO = Path.home() / "Downloads" / "TeraBox"
 POR_PAGINA = 100
+PARALELO_POR_DEFECTO = 4   # archivos descargándose a la vez
+PARALELO_MAXIMO = 8
+REINTENTOS = 8
+TROZO = 256 * 1024
 
 
 # ----------------------------------------------------------------- utilidades
@@ -186,6 +194,121 @@ def recorrer(cabeceras: dict, datos: dict, carpeta: str, relativa: Path, salida:
 
 
 # ---------------------------------------------------------------- descargas
+def corto(nombre: str, largo: int = 14) -> str:
+    """El final del nombre suele ser lo que distingue (p. ej. '- 01.mkv')."""
+    return nombre if len(nombre) <= largo else "…" + nombre[-(largo - 1):]
+
+
+class Progreso:
+    """Lleva la cuenta de lo descargado por todos los hilos y la muestra en una línea."""
+
+    def __init__(self, total: int):
+        self.total = total
+        self.por_archivo = {}          # nombre corto -> (bytes hechos, bytes totales)
+        self.hecho = 0
+        self.lock = threading.Lock()
+        self.muestras = [(time.time(), 0)]
+
+    def empezar(self, nombre: str, hecho: int, total: int) -> None:
+        with self.lock:
+            self.por_archivo[nombre] = (hecho, total)
+
+    def sumar(self, nombre: str, n: int) -> None:
+        with self.lock:
+            h, t = self.por_archivo.get(nombre, (0, 0))
+            self.por_archivo[nombre] = (h + n, t)
+            self.hecho += n
+
+    def reiniciar(self, nombre: str) -> None:
+        """El servidor no aceptó continuar: el archivo empieza de cero."""
+        with self.lock:
+            h, t = self.por_archivo.get(nombre, (0, 0))
+            self.hecho -= h
+            self.por_archivo[nombre] = (0, t)
+
+    def terminar(self, nombre: str) -> None:
+        with self.lock:
+            self.por_archivo.pop(nombre, None)
+
+    def avisar(self, texto: str) -> None:
+        with self.lock:
+            ancho = shutil.get_terminal_size((100, 20)).columns
+            print("\r" + " " * (ancho - 1) + "\r" + texto, flush=True)
+
+    def linea(self) -> str:
+        with self.lock:
+            ahora = time.time()
+            self.muestras.append((ahora, self.hecho))
+            self.muestras = [m for m in self.muestras if ahora - m[0] <= 10]
+            t0, b0 = self.muestras[0]
+            vel = (self.hecho - b0) / (ahora - t0) if ahora > t0 else 0
+            pct = self.hecho / self.total * 100 if self.total else 0
+            falta = (self.total - self.hecho) / vel if vel > 0 else 0
+            eta = time.strftime("%H:%M:%S", time.gmtime(falta)) if vel > 0 else "--:--:--"
+            activos = ", ".join(
+                f"{corto(n)} {h / t * 100:.0f}%" if t else corto(n)
+                for n, (h, t) in self.por_archivo.items()
+            )
+            return (f"{pct:5.1f}% {tam_legible(self.hecho)}/{tam_legible(self.total)} | "
+                    f"{tam_legible(vel)}/s | quedan {eta} | {activos}")
+
+    def mostrar(self) -> None:
+        ancho = shutil.get_terminal_size((100, 20)).columns - 1
+        print("\r" + self.linea()[:ancho].ljust(ancho), end="", flush=True)
+
+
+def bajar_archivo(a: dict, cabeceras_dl: dict, progreso: Progreso, parar: threading.Event) -> str:
+    """Descarga un archivo con reanudación y reintentos. Devuelve 'ok', 'parado' o un error."""
+    ruta = CARPETA_DESTINO / a["relativa"] / a["file_name"]
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    total = a["size_bytes"]
+    corto = a["file_name"]
+    progreso.empezar(corto, ruta.stat().st_size if ruta.exists() else 0, total)
+    ultimo_error = ""
+
+    for intento in range(1, REINTENTOS + 1):
+        if parar.is_set():
+            return "parado"
+        hecho = ruta.stat().st_size if ruta.exists() else 0
+        if total and hecho >= total:
+            progreso.terminar(corto)
+            return "ok"
+        cab = dict(cabeceras_dl)
+        if hecho:
+            cab["Range"] = f"bytes={hecho}-"
+        try:
+            with requests.get(a["download_link"], headers=cab, stream=True, timeout=(20, 60)) as r:
+                if r.status_code == 416:          # ya estaba completo
+                    progreso.terminar(corto)
+                    return "ok"
+                r.raise_for_status()
+                if hecho and r.status_code == 200:  # no acepta continuar: desde cero
+                    progreso.reiniciar(corto)
+                    hecho = 0
+                with open(ruta, "ab" if hecho else "wb") as f:
+                    for trozo in r.iter_content(TROZO):
+                        if parar.is_set():
+                            return "parado"
+                        if trozo:
+                            f.write(trozo)
+                            progreso.sumar(corto, len(trozo))
+            if not total or ruta.stat().st_size >= total:
+                progreso.terminar(corto)
+                return "ok"
+            ultimo_error = "la conexión se cerró antes de terminar"
+        except requests.RequestException as e:
+            ultimo_error = str(e)[:120]
+        espera = min(2 ** intento, 60)
+        progreso.avisar(f"  ⚠ {corto}: {ultimo_error}. Reintento {intento}/{REINTENTOS} en {espera}s")
+        for _ in range(espera):
+            if parar.is_set():
+                return "parado"
+            time.sleep(1)
+
+    progreso.terminar(corto)
+    return ultimo_error or "error desconocido"
+
+
 def descargar_enlace(cliente: TeraboxDL, enlace: str) -> None:
     print("\nLeyendo el contenido del enlace...")
     # Las cabeceras de la librería fijan "Host: www.terabox.app", lo que choca con
@@ -211,29 +334,59 @@ def descargar_enlace(cliente: TeraboxDL, enlace: str) -> None:
     print(f"Se guardarán en: {CARPETA_DESTINO}")
     if input("¿Empezar la descarga? (S/n): ").strip().lower() == "n":
         return
+    resp = input(f"¿Cuántos archivos a la vez? (1-{PARALELO_MAXIMO}) [{PARALELO_POR_DEFECTO}]: ").strip()
+    paralelo = int(resp) if resp.isdigit() else PARALELO_POR_DEFECTO
+    paralelo = max(1, min(PARALELO_MAXIMO, paralelo))
 
-    ok, saltados, fallos = 0, 0, []
-    for n, a in enumerate(archivos, 1):
-        destino = CARPETA_DESTINO / a["relativa"]
-        destino.mkdir(parents=True, exist_ok=True)
-        ruta = destino / a["file_name"]
-        print(f"\n[{n}/{len(archivos)}] {a['relativa'] / a['file_name']}  ({tam_legible(a['size_bytes'])})")
-
+    # Separar lo que ya está, lo que no tiene enlace y lo que hay que bajar
+    ok, saltados, fallos, pendientes = 0, 0, [], []
+    for a in archivos:
+        ruta = CARPETA_DESTINO / a["relativa"] / a["file_name"]
         if ruta.exists() and a["size_bytes"] and ruta.stat().st_size >= a["size_bytes"]:
-            print("  Ya estaba descargado, lo salto.")
             saltados += 1
-            continue
-        if not a["download_link"]:
-            print("  ✗ TeraBox no dio enlace de descarga para este archivo.")
-            fallos.append(a)
-            continue
-
-        res = cliente.download(a, save_path=str(destino))
-        if "error" in res:
-            print(f"\n  ✗ {res['error']}")
+        elif not a["download_link"]:
+            print(f"  ✗ Sin enlace de descarga: {a['file_name']}")
             fallos.append(a)
         else:
-            ok += 1
+            pendientes.append(a)
+    if saltados:
+        print(f"{saltados} archivo(s) ya estaban descargados, se saltan.")
+    if not pendientes:
+        print("No queda nada por descargar.")
+        return
+
+    total_pend = sum(a["size_bytes"] for a in pendientes)
+    progreso = Progreso(total_pend)
+    for a in pendientes:  # contar lo que ya había a medias
+        ruta = CARPETA_DESTINO / a["relativa"] / a["file_name"]
+        if ruta.exists():
+            progreso.hecho += min(ruta.stat().st_size, a["size_bytes"] or ruta.stat().st_size)
+    progreso.muestras = [(time.time(), progreso.hecho)]
+
+    print(f"\nDescargando {len(pendientes)} archivo(s), {paralelo} a la vez. "
+          f"Ctrl+C para parar (luego se puede continuar).\n")
+    parar = threading.Event()
+    with ThreadPoolExecutor(max_workers=paralelo) as pool:
+        tareas = {pool.submit(bajar_archivo, a, cliente.dlheaders, progreso, parar): a
+                  for a in pendientes}
+        try:
+            while any(not t.done() for t in tareas):
+                progreso.mostrar()
+                time.sleep(1)
+        except KeyboardInterrupt:
+            parar.set()
+            progreso.avisar("\nParando… (lo descargado se conserva)")
+        for t, a in tareas.items():
+            res = t.result()
+            if res == "ok":
+                ok += 1
+            elif res != "parado":
+                fallos.append(a)
+                progreso.avisar(f"  ✗ {a['file_name']}: {res}")
+    progreso.mostrar()
+    print()
+    if parar.is_set():
+        raise KeyboardInterrupt
 
     print("\n" + "=" * 60)
     print(f"Descargados: {ok}   Ya estaban: {saltados}   Fallidos: {len(fallos)}")
